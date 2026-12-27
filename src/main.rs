@@ -1,134 +1,55 @@
-use std::{num::NonZeroU64, time::Duration};
-
+use anyhow::{Context, Result};
 use clap::Parser;
-use freya::prelude::*;
-use freya::winit;
-use ui::{ScreenshotSession, TextDisplayWindow};
+use freya::{prelude::*, winit::event_loop::EventLoop};
 
+use desktop::Action;
+use settings::{Args, Settings};
+
+mod capture;
+mod desktop;
 mod history;
 mod ocr;
+mod settings;
 mod ui;
 
-#[derive(Parser, Debug)]
-#[command(version, about, long_about = None)]
-struct Args {
-    /// The model to use for OCR (default: allenai/olmocr-2-7b)
-    #[arg(short, long)]
-    model: Option<String>,
-
-    /// The base URL of the OpenAI-compatible API (default: http://localhost:1234/v1)
-    #[arg(short, long)]
-    url: Option<String>,
-
-    /// Whether to display the captured screenshot in the result window (default: true)
-    #[arg(short, long, default_value_t = true, action = clap::ArgAction::Set)]
-    display_screenshot: bool,
-
-    #[arg(
-        long,
-        help = "Open saved captures without starting screen capture or contacting the OCR server"
-    )]
-    history: bool,
-
-    #[arg(
-        long,
-        default_value = "120",
-        value_name = "SECONDS",
-        help = "Maximum time to wait for an OCR response (must be greater than zero)"
-    )]
-    timeout: NonZeroU64,
-}
-
-fn main() {
+fn main() -> Result<()> {
     let args = Args::parse();
+    let path = dirs::home_dir()
+        .context("Could not determine home directory")?
+        .join(".openocr/settings.json");
+    let settings = args.resolve(Settings::load(&path)?)?;
+    if args.save_settings {
+        return settings.save(&path).context("Could not save settings.json");
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()
-        .expect("Failed to build Tokio runtime");
+        .build()?;
     let _guard = rt.enter();
-
-    let mut session = State::create_global(ScreenshotSession::new(
-        args.display_screenshot,
-        history::get_history(),
-    ));
-    if args.history {
-        session.write().show_latest();
-        launch(LaunchConfig::new().with_window(ui::result_window(session)));
-        return;
-    }
-
-    let url = args
-        .url
-        .unwrap_or_else(|| "http://localhost:1234/v1".to_string());
-    let model = args
-        .model
-        .unwrap_or_else(|| "allenai/olmocr-2-7b".to_string());
-    let display_screenshot = args.display_screenshot;
-
-    dbg!("Using model: {}", &model);
-    dbg!("Using API URL: {}", &url);
-    dbg!(
-        "Display screenshot in result window: {}",
-        display_screenshot
-    );
-
-    let xcap_monitors = xcap::Monitor::all().unwrap();
-    let mut launch_config = LaunchConfig::new();
-    for (i, monitor) in xcap_monitors.into_iter().enumerate() {
-        launch_config = launch_config.with_window(
-            WindowConfig::new_app(TextDisplayWindow {
-                model: model.clone().into(),
-                url: url.clone().into(),
-                monitor: monitor.clone(),
-                timeout: Duration::from_secs(args.timeout.get()),
-                session,
-            })
-            .with_title("OpenOCR")
-            .with_transparency(true)
-            .with_background(Color::TRANSPARENT)
-            .with_decorations(false)
-            .with_window_attributes(move |attributes, el| {
-                let monitor = el.available_monitors().nth(i).unwrap();
-                attributes
-                    .with_fullscreen(Some(winit::window::Fullscreen::Borderless(Some(
-                        monitor.clone(),
-                    ))))
-                    .with_inner_size(monitor.size())
-            }),
-        )
-    }
-
-    launch(launch_config);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cli_keeps_capture_defaults_and_supports_history_mode() {
-        let defaults = Args::try_parse_from(["openocr"]).unwrap();
-        assert!(!defaults.history);
-        assert!(defaults.display_screenshot);
-        assert_eq!(defaults.timeout.get(), 120);
-        let history = Args::try_parse_from([
-            "openocr",
-            "--history",
-            "--display-screenshot",
-            "false",
-            "--timeout",
-            "300",
-        ])
-        .unwrap();
-        assert!(history.history);
-        assert!(!history.display_screenshot);
-        assert_eq!(history.timeout.get(), 300);
-    }
-
-    #[test]
-    fn cli_rejects_invalid_timeouts() {
-        for timeout in ["0", "-1", "abc"] {
-            assert!(Args::try_parse_from(["openocr", "--timeout", timeout]).is_err());
-        }
-    }
+    let event_loop = EventLoop::<NativeEvent>::with_user_event()
+        .build()
+        .context("Could not open a graphical desktop. OpenOCR requires an X11 session")?;
+    let session = State::create_global(ui::ScreenshotSession::with_settings(settings));
+    let config = LaunchConfig::new()
+        .with_event_loop(event_loop)
+        .with_exit_on_close(!args.tray)
+        .with_task(move |_| ui::watch_theme(session));
+    let handle =
+        move |action, renderer: &mut RendererContext<'_>| ui::handle(session, action, renderer);
+    let config = if args.tray {
+        desktop::install(config, handle)?
+    } else {
+        let action = if args.history {
+            Action::History
+        } else {
+            Action::Capture
+        };
+        config.with_task(move |proxy| async move {
+            let _ = proxy
+                .post_callback(move |renderer| handle(action, renderer))
+                .await;
+        })
+    };
+    launch(config);
+    Ok(())
 }
