@@ -1,119 +1,81 @@
 # openocr
 
-A lightweight desktop OCR tool built with Rust. Select any region of your screen, and openocr captures it, sends it to a local LLM via [LM Studio](https://lmstudio.ai/), and returns the extracted text -- all running locally on your machine.
+Select a screen region on Linux/X11 and extract text with a vision model. OpenOCR sends the cropped PNG to an OpenAI-compatible Chat Completions endpoint, by default [LM Studio](https://lmstudio.ai/) on your own machine. The desktop UI uses [Freya](https://github.com/marc2332/freya).
 
-Built with [Freya 0.5.0](https://github.com/marc2332/freya), a native Rust GUI framework powered by Skia and winit.
+![OpenOCR workspace showing a sample agenda, its extracted text and the searchable capture library](demo.png)
 
-![OpenOCR's light workspace with capture history, source image, and extracted text](demo.png)
+## Build and run
 
-## Workspace
-
-- Light surfaces, indigo accents, and readable typography
-- A capture library with thumbnails, text previews, relative timestamps, and an active selection
-- Side-by-side source and text cards that stack in smaller windows
-- Selectable text, one-click copying with confirmation, and word/character counts
-- A guided capture overlay with an unobstructed selection, reading status, and visible errors
-
-Screenshots and history stay in `~/.openocr/`. Images are sent to the API endpoint you configure, which defaults to local LM Studio.
-
-Open previous captures with `openocr --history`, without taking a screenshot or contacting the OCR server. The newest saved capture is selected automatically. Saved text remains available if its source image has been deleted.
-
-## How It Works
-
-1. **Launch** -- openocr creates a transparent fullscreen overlay on each connected monitor
-2. **Select** -- click and drag to draw a selection rectangle over the text you want to extract
-3. **Extract** -- the selected region is captured, cropped, and sent to a vision-capable LLM running in LM Studio
-4. **Result** -- a new window appears with the extracted text and the captured screenshot, plus a button to copy the text to your clipboard
-5. **Exit** -- press `ESC` at any time to quit
-
-## Prerequisites
-
-- **Rust 1.97.1 or newer** (edition 2024) -- install via [rustup](https://rustup.rs/)
-- **LM Studio** running locally with a vision-capable model loaded (default: `allenai/olmocr-2-7b`)
-- **Linux** with X11 (screen capture uses `xcap`)
-
-## Installation
+Use Rust 1.97.1 or newer and an X11 desktop. For OCR, load a vision-capable model in LM Studio and start its local server. Browsing history needs neither a model nor a running server.
 
 ```sh
 git clone https://github.com/aspnxdd/openocr.git
 cd openocr
-cargo build --release
+cargo build --release --locked
+./target/release/openocr
 ```
+
+Drag over the text on one display. The workspace shows the image while the model reads it. Select or copy the output, inspect the source at **100%** with **Zoom**, or start another selection with **New capture**. The panels stack in narrow windows.
+
+- **Retry** sends the current image again using the current endpoint and preset. If OCR fails on a new capture, the previous text stays available to copy and **Retry new image** retries the new capture. Retrying a saved capture updates its text in place, even after a failed save.
+- **Search** filters the library by the full text, ignoring case. Select a match to open it. **Delete** removes the selected capture; **Clear library** includes entries hidden by search. Both require confirmation.
+- **Esc** cancels a selection and returns to the previous workspace, if any. In the workspace it dismisses a dialog or zoom, then clears a search, then closes the window.
 
 ## Usage
 
-Make sure LM Studio is running with a vision model loaded, then:
-
 ```sh
-# Run with defaults
-cargo run --release
+# Open the newest saved capture without taking a screenshot or calling the API
+./target/release/openocr --history
 
-# Specify a different model
-cargo run --release -- --model "your-model-name"
+# Use a different endpoint and allow five minutes for a response
+./target/release/openocr --url http://localhost:8080/v1 --model my-vision-model --timeout 300
 
-# Use a different API endpoint
-cargo run --release -- --url "http://localhost:8080/v1"
+# Copy code automatically without saving the new capture to disk
+./target/release/openocr --preset code --no-save --copy
 
-# Disable screenshot display in the result window
-cargo run --release -- --display-screenshot false
+# Remember a dark, text-only workspace and exit
+./target/release/openocr --theme dark --display-screenshot false --save-settings
 
-# Browse saved captures without screen capture or an OCR server
-cargo run --release -- --history
-
-# Allow a slower local model up to five minutes per request
-cargo run --release -- --timeout 300
+# Stay in the tray and use Ctrl+Shift+O to capture
+./target/release/openocr --tray
 ```
 
-### CLI Options
+| Option | Default | Effect |
+| --- | --- | --- |
+| `-m`, `--model` | `allenai/olmocr-2-7b` | Vision model identifier |
+| `-u`, `--url` | `http://localhost:1234/v1` | API base URL, not the full completions route |
+| `--timeout` | `120` | Positive request deadline in seconds |
+| `--preset` | `text` | Request `text`, `markdown`, `code` or a Markdown `table` |
+| `--theme` | `system` | Follow the XDG desktop portal’s color scheme (light fallback) or force `light` or `dark` |
+| `-d`, `--display-screenshot` | `true` | `false` hides the source panel and all thumbnails, **not** storage |
+| `--no-save` | off | Keep new results and retries in memory only |
+| `--copy` | off | Copy successful, nonempty OCR results automatically |
+| `--history` | off | Open the library instead of starting a selection |
+| `--tray` | off | Run in the background with a global X11 shortcut and tray menu |
+| `--save-settings` | off | Save the effective preferences to `~/.openocr/settings.json` and exit |
 
-| Flag                   | Short | Default                    | Description                                       |
-| ---------------------- | ----- | -------------------------- | ------------------------------------------------- |
-| `--model`              | `-m`  | `allenai/olmocr-2-7b`      | LLM model name for OCR                            |
-| `--url`                | `-u`  | `http://localhost:1234/v1` | OpenAI-compatible API base URL                    |
-| `--display-screenshot` | `-d`  | `true`                     | Show the captured screenshot in the result window |
-| `--history`            |       | `false`                    | Open the saved capture library instead of capture overlays |
-| `--timeout`            |       | `120`                      | OCR request deadline in seconds; must be greater than zero |
+CLI options override saved preferences for one run unless you use `--save-settings`. Use `--no-save=false` or `--copy=false` to turn a saved flag off. The three startup modes `--history`, `--tray` and `--save-settings` are mutually exclusive and never persisted.
 
-History mode opens only the workspace; launch without `--history` to take a new capture. It still requires a graphical desktop, but does not enumerate or capture monitors.
+Tray mode requires an X11 session, a free **Ctrl+Shift+O** binding and a D-Bus StatusNotifier tray host. Its menu offers **Capture**, **History** and **Quit**. Closing the workspace leaves the tray running. No autostart entry or desktop shortcut settings are installed.
 
-### Reliability and recovery
+## Privacy and recovery
 
-- Requests that exceed `--timeout` show an error and allow another selection. Increase the deadline for slow models; requests are not retried automatically.
-- History saves run off the UI thread, serialize writers with `~/.openocr/history.lock`, write the PNG first, then atomically replace the JSON index. Existing history is not overwritten if it cannot be read or parsed. New screenshots and index files are owner-only (`0600`) on Unix; existing screenshot permissions are not changed.
-- A history load or save failure is shown in the UI. Extracted text remains available for copying when saving fails. If `history.json` is corrupt, back it up before repairing it; the app does not automatically reset it.
-- Atomic replacement protects against partial index writes, not every power-loss scenario. An interrupted save can leave an unlisted image in `~/.openocr/screenshots/`.
-
-## Key Dependencies
-
-| Crate                                         | Role                                   |
-| --------------------------------------------- | -------------------------------------- |
-| [freya](https://github.com/marc2332/freya)    | GUI framework (Skia + winit)           |
-| [xcap](https://crates.io/crates/xcap)         | Screen capture and monitor enumeration |
-| [rig-core](https://crates.io/crates/rig-core) | LLM client (OpenAI-compatible API)     |
-| [image](https://crates.io/crates/image)       | Image cropping                         |
-| [clap](https://crates.io/crates/clap)         | CLI argument parsing                   |
-| [tokio](https://crates.io/crates/tokio)       | Async runtime                          |
+- **Only use an endpoint you trust.** The server receives the selected image, including on retry. `--no-save` skips OpenOCR history writes for captures and retries; it does not prevent server logging, disable the clipboard, or hide existing history. Clipboard managers may retain copied text.
+- OpenOCR stores images in `~/.openocr/screenshots/` and text in `~/.openocr/history.json`. New images, indexes and settings use mode `0600`; existing images are not re-permissioned. Settings are plain JSON, so avoid putting credentials in the URL.
+- Missing images do not prevent reading saved text. Retry and deletion check source ownership using Linux `/proc`; keep `screenshots/` as a regular directory on the same mount as `~/.openocr/`. Deletion removes the confirmed entries from the latest locked index before cleaning up their images. If cleanup fails, the app reports a warning. A crash may leave an unlisted PNG.
+- Writers use `history.lock` and replace the synced JSON index atomically. If the index is corrupt, back it up before repairing it. The app will not silently reset it. If saving fails, the result is still available to copy.
+- A timeout, filtered reply or incomplete response is reported rather than saved as a successful extraction. Check the server and model settings, then use **Retry**. For a token limit, select less text or raise the model's output limit.
 
 ## Development
 
 ```sh
-# Format Rust and TOML files
 just f
-
-# Build in debug mode
-cargo build
-
-# Run in debug mode
-cargo run
-
-# Filesystem, mock OCR server, CLI, and headless UI tests
 cargo test --locked
-
-# Check the optional developer-tools integration
+cargo clippy --locked --all-targets -- -D warnings
 cargo check --locked --features devtools
 ```
 
-UI tests render wide, compact, and text-only previews to `target/workspace-*.png` without launching a desktop window. The `--display-screenshot false` option also hides source images when browsing history. Persistence tests use isolated temporary directories, and OCR tests use a local mock server; neither touches your saved history nor requires LM Studio.
+Tests use isolated temporary directories and a local mock server, not your saved history or LM Studio. Headless UI tests write previews to `target/workspace-*.png`. Real multi-monitor placement, the system tray and desktop clipboard still need testing on your target desktop.
 
 ## License
 
