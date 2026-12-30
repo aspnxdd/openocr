@@ -1,0 +1,127 @@
+diff --git a/src/ocr.rs b/src/ocr.rs
+index 98fdd61..fc328c7 100644
+--- a/src/ocr.rs
++++ b/src/ocr.rs
+@@ -83,6 +83,10 @@ pub async fn perform_ocr(
+     prepared(url, model, png_bytes.to_vec(), timeout, preset).await
+ }
+
++thread_local! {
++    pub(crate) static USAGE: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
++}
++
+ pub(crate) async fn prepared(
+     url: &str,
+     model: &str,
+@@ -123,6 +127,13 @@ pub(crate) async fn prepared(
+     })?
+     .map_err(request_error)?;
+
++    let usage = &response.raw["usage"];
++    USAGE.set(Some((
++        usage["prompt_tokens"].as_u64().unwrap_or_default(),
++        usage["completion_tokens"].as_u64().unwrap_or_default(),
++        response.raw["model"] == model,
++    )));
++
+     // Rig also reports Stop when the server omitted the finish reason.
+     match response.stop() {
+         StopReason::Stop if response.finish_reason() == Some(FinishReason::Stop) => {
+diff --git a/src/ui/workspace/profile.rs b/src/ui/workspace/profile.rs
+index 7a9bcdb..0d5bc2e 100644
+--- a/src/ui/workspace/profile.rs
++++ b/src/ui/workspace/profile.rs
+@@ -364,6 +364,10 @@ fn network(png: &[u8], width: usize, wait_ms: u64) {
+                 png
+             );
+             if i == 0 && !share {
++                if std::env::var_os("LIVE_CASES").is_some() {
++                    fs::write(format!("body-{width}.json"), &buf[header..header + len]).unwrap();
++                    return;
++                }
+                 println!(
+                     "F,network,{width},wait,{wait_ms},body,{len},reply,{}",
+                     body.len()
+@@ -373,6 +377,82 @@ fn network(png: &[u8], width: usize, wait_ms: u64) {
+     }
+ }
+
++#[test]
++#[ignore]
++fn live() {
++    let cases = std::env::var("LIVE_CASES").expect("explicit local workload required");
++    let demo = image::open("demo.png").unwrap().into_rgba8();
++    let big = image::RgbaImage::from_fn(1920, 1080, |x, y| *demo.get_pixel(x % 1180, y % 780));
++    let settings = Settings::default();
++    let rt = tokio::runtime::Runtime::new().unwrap();
++    println!(
++        "\ncase,width,variant,png_bytes,prep_ms,total_ms,prompt_tokens,completion_tokens,chars,contains_mapping"
++    );
++    for (index, case) in cases.split(',').enumerate() {
++        let (mode, width) = case.split_once(':').unwrap();
++        let width = width.parse::<u32>().unwrap();
++        let reduced;
++        let (img, x, y, h) = match width {
++            535 => (&big, 320, 365, 32),
++            640 => (&big, 370, 240, 360),
++            1180 => (&demo, 0, 0, 780),
++            1280 => {
++                let start = Instant::now();
++                reduced =
++                    image::imageops::resize(&big, 1280, 720, image::imageops::FilterType::Triangle);
++                eprintln!("resize_ms={:.3}", start.elapsed().as_secs_f64() * 1000.);
++                (&reduced, 0, 0, 720)
++            }
++            1920 => (&big, 0, 0, 1080),
++            _ => panic!("unknown fixture"),
++        };
++        let png = Bytes::from(
++            capture::crop_png(
++                img,
++                img.dimensions(),
++                (x as f64, y as f64).into(),
++                ((x + width) as f64, (y + h) as f64).into(),
++                Size2D::new(img.width() as f32, img.height() as f32),
++            )
++            .unwrap(),
++        );
++        if mode == "body" {
++            network(&png, width as usize, 0);
++            continue;
++        }
++        let timeout = Duration::from_secs(settings.timeout.get());
++        let start = Instant::now();
++        let result = match mode {
++            "base" => rt.block_on(ocr::perform_ocr(
++                &settings.url,
++                &settings.model,
++                &png,
++                timeout,
++                settings.preset,
++            )),
++            "share" => rt.block_on(ocr::prepared(
++                &settings.url,
++                &settings.model,
++                png.clone(),
++                timeout,
++                settings.preset,
++            )),
++            _ => panic!("unknown variant"),
++        };
++        let total = start.elapsed().as_secs_f64() * 1000.;
++        let text = result.unwrap_or_else(|err| panic!("{case} failed after {total:.3} ms: {err}"));
++        let prep = (ocr::PREP.get().unwrap() - start).as_secs_f64() * 1000.;
++        let (input, output, model_ok) = ocr::USAGE.take().unwrap();
++        assert!(model_ok && !text.trim().is_empty());
++        let hit = text.to_lowercase().contains("mapping the coast");
++        println!(
++            "{index},{width},{mode},{},{prep:.3},{total:.3},{input},{output},{},{hit}",
++            png.len(),
++            text.chars().count()
++        );
++    }
++}
++
+ #[test]
+ #[ignore]
+ fn measure() {

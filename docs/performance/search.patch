@@ -1,0 +1,120 @@
+diff --git a/src/ui/workspace.rs b/src/ui/workspace.rs
+index 1634bb5..1fb2204 100644
+--- a/src/ui/workspace.rs
++++ b/src/ui/workspace.rs
+@@ -298,10 +298,10 @@ fn library(
+     let c = &theme.read().colors;
+     let state = session.read();
+     let total = state.history.len();
+-    let filter = UniCase::new(query.read().trim()).to_folded_case();
+-    let (matches, scan) = tests::profile::time(|| {
+-        (!filter.is_empty()).then(|| {
+-            let baseline = || {
++    let ((filter, matches), scan) = tests::profile::time(|| {
++        let baseline = || {
++            let filter = UniCase::new(query.read().trim()).to_folded_case();
++            let matches = (!filter.is_empty()).then(|| {
+                 state
+                     .history
+                     .iter()
+@@ -313,30 +313,17 @@ fn library(
+                     })
+                     .map(|(index, _)| index)
+                     .collect::<Vec<_>>()
+-            };
+-            tests::profile::CACHE.with_borrow_mut(|cache| {
+-                let Some(folded) = cache else {
+-                    return baseline();
+-                };
+-                if folded.is_empty() {
+-                    *folded = state
+-                        .history
+-                        .iter()
+-                        .map(|e| UniCase::new(&e.response).to_folded_case())
+-                        .collect();
+-                }
+-                let hits = folded
+-                    .iter()
+-                    .enumerate()
+-                    .filter(|(_, text)| text.contains(&filter))
+-                    .map(|(i, _)| i)
+-                    .collect::<Vec<_>>();
+-                if tests::profile::CHECK.get() {
+-                    assert_eq!(hits, baseline());
+-                }
+-                hits
+-            })
+-        })
++            });
++            (filter, matches)
++        };
++        if !tests::profile::CACHE.get() {
++            return baseline();
++        }
++        let result = state.search_history(&query.read());
++        if tests::profile::CHECK.get() {
++            assert_eq!(result, baseline());
++        }
++        result
+     });
+     tests::profile::SCAN.with(|s| s.set(s.get() + scan));
+     let len = matches.as_ref().map_or(total, Vec::len);
+diff --git a/src/ui/workspace/profile.rs b/src/ui/workspace/profile.rs
+index 7a9bcdb..cd6604b 100644
+--- a/src/ui/workspace/profile.rs
++++ b/src/ui/workspace/profile.rs
+@@ -53,7 +53,7 @@ impl std::ops::Add for Sample {
+ }
+ thread_local! {
+     pub(crate) static SCAN: Cell<Sample> = Cell::default();
+-    pub(crate) static CACHE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
++    pub(crate) static CACHE: Cell<bool> = const { Cell::new(false) };
+     pub(crate) static CHECK: Cell<bool> = const { Cell::new(false) };
+ }
+ fn pairs() -> impl Iterator<Item = (usize, bool)> {
+@@ -117,13 +117,16 @@ fn workspace_run(rows: Vec<ScreenshotData>, kind: &str) {
+     let query = if broad { "release" } else { "invoice" };
+     let mut session = ScreenshotSession::new(visible, Ok(rows));
+     session.show_latest();
+-    let (mut runner, state) = launch(session, 1180., 780.);
++    let (mut runner, mut state) = launch(session, 1180., 780.);
+     if visible {
+         runner.poll_n(Duration::from_millis(30), 10);
+         assert!(images(&runner).len() >= 2);
+     }
+     for (i, cached) in pairs() {
+-        CACHE.set(cached.then(Vec::new));
++        CACHE.set(cached);
++        state.write().folded_history.take();
++        runner.sync_and_update();
++        assert!(state.peek().folded_history.get().is_none());
+         CHECK.set(i == 0);
+         let tag = if cached { "cache" } else { "base" };
+         let point = paragraph_starting_with(&runner, "Search")
+@@ -146,12 +149,11 @@ fn workspace_run(rows: Vec<ScreenshotData>, kind: &str) {
+         }
+         log(&format!("{kind}_typing_{tag}"), n, i, total);
+         if cached && i == 0 {
+-            CACHE.with_borrow(|cache| {
+-                let folded = cache.as_ref().unwrap();
+-                let bytes = folded.capacity() * size_of::<String>()
+-                    + folded.iter().map(String::capacity).sum::<usize>();
+-                println!("F,retained,{n},{kind},{bytes}");
+-            });
++            let state = state.peek();
++            let folded = state.folded_history.get().unwrap();
++            let bytes = folded.capacity() * size_of::<String>()
++                + folded.iter().map(String::capacity).sum::<usize>();
++            println!("F,retained,{n},{kind},{bytes}");
+         }
+         if broad {
+             find_label(&runner, &n.to_string());
+@@ -177,6 +179,7 @@ fn workspace_run(rows: Vec<ScreenshotData>, kind: &str) {
+             runner.press_key(Key::Named(NamedKey::Escape));
+             runner.sync_and_update();
+         }
+-        CACHE.set(None);
++        assert_eq!(state.peek().folded_history.get().is_some(), cached);
++        CACHE.set(false);
+     }
+ }

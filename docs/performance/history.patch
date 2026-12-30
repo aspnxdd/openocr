@@ -1,0 +1,246 @@
+diff --git a/src/history.rs b/src/history.rs
+index d36c79c..d799b52 100644
+--- a/src/history.rs
++++ b/src/history.rs
+@@ -9,7 +9,7 @@ use std::{
+ use anyhow::{Context, Result};
+ use serde::{Deserialize, Serialize};
+
+-#[derive(Serialize, Deserialize, Debug, Clone)]
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+ pub struct ScreenshotData {
+     pub screenshot_path: String,
+     pub created_at: u64,
+@@ -39,6 +39,10 @@ pub fn save_screenshot(png_bytes: &[u8], response: &str) -> Result<ScreenshotDat
+ }
+
+ thread_local! {
++    pub(crate) static WRITE_MODE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("base") };
++    pub(crate) static READ_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++    pub(crate) static PARSE_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++    pub(crate) static WRITE_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+     pub(crate) static PNG_SYNC: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+     pub(crate) static JSON_SYNC: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+ }
+@@ -214,10 +218,22 @@ fn create_private_file(path: &Path) -> io::Result<File> {
+
+ pub(crate) fn write_json(path: &Path, value: &(impl Serialize + ?Sized)) -> Result<()> {
+     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+-    let mut file = BufWriter::new(create_private_file(&temporary)?);
++    let raw = create_private_file(&temporary)?;
++    let mode = WRITE_MODE.get();
++    let mut file = if mode == "large" {
++        BufWriter::with_capacity(64 * 1024, raw)
++    } else {
++        BufWriter::new(raw)
++    };
+     let result = (|| {
+-        serde_json::to_writer_pretty(&mut file, value)?;
++        let start = std::time::Instant::now();
++        if mode == "compact" {
++            serde_json::to_writer(&mut file, value)?;
++        } else {
++            serde_json::to_writer_pretty(&mut file, value)?;
++        }
+         file.flush()?;
++        WRITE_NS.set(start.elapsed().as_nanos() as u64);
+         let start = std::time::Instant::now();
+         file.get_ref().sync_all()?;
+         JSON_SYNC.set(start.elapsed().as_nanos() as u64);
+@@ -241,13 +257,18 @@ pub fn get_history() -> Result<Vec<ScreenshotData>> {
+ }
+
+ pub(crate) fn get_history_at(root: &Path) -> Result<Vec<ScreenshotData>> {
++    let start = std::time::Instant::now();
+     let data = match fs::read_to_string(root.join("history.json")) {
+         Ok(data) => data,
+         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+         Err(error) => return Err(error).context("Could not read history.json"),
+     };
+-    serde_json::from_str(&data)
+-        .context("Could not parse history.json; existing history was not changed")
++    READ_NS.set(start.elapsed().as_nanos() as u64);
++    let start = std::time::Instant::now();
++    let parsed = serde_json::from_str(&data)
++        .context("Could not parse history.json; existing history was not changed");
++    PARSE_NS.set(start.elapsed().as_nanos() as u64);
++    parsed
+ }
+
+ #[cfg(test)]
+diff --git a/src/ui/workspace/profile.rs b/src/ui/workspace/profile.rs
+index 7a9bcdb..086a775 100644
+--- a/src/ui/workspace/profile.rs
++++ b/src/ui/workspace/profile.rs
+@@ -1,3 +1,5 @@
++mod persistence;
++
+ use super::*;
+ use crate::{history::ScreenshotData, ocr};
+ use std::{
+diff --git a/src/ui/workspace/persistence.rs b/src/ui/workspace/persistence.rs
+new file mode 100644
+index 0000000..bcd438c
+--- /dev/null
++++ b/src/ui/workspace/persistence.rs
+@@ -0,0 +1,160 @@
++use super::*;
++use std::os::unix::fs::PermissionsExt;
++
++fn load(root: &Path) -> (Vec<ScreenshotData>, u64, u64) {
++    let data = history::get_history_at(root).unwrap();
++    (data, history::READ_NS.get(), history::PARSE_NS.get())
++}
++
++async fn reload(root: &Path, rows: &[ScreenshotData], reopen: bool) {
++    let n = rows.len();
++    let action = if reopen { "reopen" } else { "launch" };
++    for (i, worker) in pairs() {
++        let prior = if reopen { rows.to_vec() } else { vec![] };
++        let mut session = ScreenshotSession::new(true, Ok(prior));
++        if reopen {
++            session.history[0].response = "stale".into();
++        }
++        let tag = if worker { "worker" } else { "base" };
++        let calls = CALLS.load(Relaxed);
++        let bytes = BYTES.load(Relaxed);
++        let start = Instant::now();
++        let ((data, read, parse), submit) = if worker {
++            let (task, submit) = time(|| {
++                let path = root.to_owned();
++                tokio::task::spawn_blocking(move || load(&path))
++            });
++            (task.await.unwrap(), submit.0)
++        } else {
++            (load(root), 0)
++        };
++        let (_, apply) = time(|| session.reload_history(Ok(data)));
++        let total = Sample(
++            start.elapsed().as_nanos() as u64,
++            CALLS.load(Relaxed) - calls,
++            BYTES.load(Relaxed) - bytes,
++        );
++        assert_eq!(session.history, rows);
++        assert!(session.history_error.is_none());
++        let caller = if worker { submit + apply.0 } else { total.0 };
++        log(&format!("{action}_total_{tag}"), n, i, total);
++        for (phase, ns) in [
++            ("caller", caller),
++            ("apply", apply.0),
++            ("read", read),
++            ("parse", parse),
++        ] {
++            log(&format!("{action}_{phase}_{tag}"), n, i, Sample(ns, 0, 0));
++        }
++    }
++}
++
++fn persist(root: &Path, rows: &[ScreenshotData], png: &[u8], seed: &[u8], save: bool) {
++    let n = rows.len();
++    let file = root.join("history.json");
++    let operation = if save { "save" } else { "replace" };
++    let modes = ["base", "large", "compact"];
++    for i in 0..WARM + RUNS {
++        for j in 0..3 {
++            let mode = modes[(i / 2 + if i % 2 == 0 { j } else { 2 - j }) % 3];
++            history::WRITE_MODE.set(mode);
++            fs::write(&file, seed).unwrap();
++            let (result, elapsed) = time(|| {
++                if save {
++                    Ok(history::save_screenshot_at(root, png, &rows[1].response).unwrap())
++                } else {
++                    Err(
++                        history::update_response_at(root, &rows[n - 1].screenshot_path, "retry")
++                            .unwrap(),
++                    )
++                }
++            });
++            log(&format!("{operation}_total_{mode}"), n, i, elapsed);
++            for (phase, ns) in [
++                ("read", history::READ_NS.get()),
++                ("parse", history::PARSE_NS.get()),
++                ("write", history::WRITE_NS.get()),
++                ("json_sync", history::JSON_SYNC.get()),
++            ] {
++                log(
++                    &format!("{operation}_{phase}_{mode}"),
++                    n,
++                    i,
++                    Sample(ns, 0, 0),
++                );
++            }
++            let mut expected = rows.to_vec();
++            match result {
++                Ok(entry) => {
++                    log(
++                        &format!("{operation}_png_sync_{mode}"),
++                        n,
++                        i,
++                        Sample(history::PNG_SYNC.get(), 0, 0),
++                    );
++                    assert_eq!(entry.response, rows[1].response);
++                    let path = Path::new(&entry.screenshot_path);
++                    assert_eq!(path.parent().unwrap(), root.join("screenshots"));
++                    assert_eq!(
++                        fs::metadata(path).unwrap().permissions().mode() & 0o777,
++                        0o600
++                    );
++                    assert_eq!(fs::read(path).unwrap(), png);
++                    fs::remove_file(path).unwrap();
++                    expected.insert(0, entry);
++                }
++                Err(updated) => {
++                    expected[n - 1].response = "retry".into();
++                    assert_eq!(updated, expected);
++                }
++            }
++            let encoded = if mode == "compact" {
++                serde_json::to_vec(&expected)
++            } else {
++                serde_json::to_vec_pretty(&expected)
++            }
++            .unwrap();
++            assert_eq!(
++                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
++                0o600
++            );
++            assert_eq!(fs::read(&file).unwrap(), encoded);
++            assert_eq!(history::get_history_at(root).unwrap(), expected);
++        }
++    }
++    history::WRITE_MODE.set("base");
++}
++
++#[test]
++#[ignore]
++fn measure_history() {
++    println!("F,alloc,{COUNT},runs,{RUNS}");
++    let root = std::env::current_dir()
++        .unwrap()
++        .join(format!("fixture-{}", uuid::Uuid::new_v4()));
++    fs::create_dir(&root).unwrap();
++    let demo = image::open("demo.png").unwrap().into_rgba8();
++    let mut png = Vec::new();
++    demo.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
++        .unwrap();
++    assert_eq!(png.len(), 160398);
++    let rt = tokio::runtime::Runtime::new().unwrap();
++    for n in [100, 1000, 10000] {
++        let rows = corpus(n, true);
++        let seed = serde_json::to_vec_pretty(&rows).unwrap();
++        println!(
++            "F,rows,{n},pretty,{},compact,{},png,{}",
++            seed.len(),
++            serde_json::to_vec(&rows).unwrap().len(),
++            png.len()
++        );
++        history::write_json(&root.join("history.json"), &rows).unwrap();
++        for reopen in [false, true] {
++            rt.block_on(reload(&root, &rows, reopen));
++        }
++        for save in [true, false] {
++            persist(&root, &rows, &png, &seed, save);
++        }
++    }
++    fs::remove_dir_all(root).unwrap();
++}

@@ -1,0 +1,637 @@
+diff --git a/src/capture.rs b/src/capture.rs
+index 4bb92ee..ece1ed8 100644
+--- a/src/capture.rs
++++ b/src/capture.rs
+@@ -108,7 +108,9 @@ pub async fn region(
+     .context("Screen capture task failed")?
+ }
+
+-fn crop_png(
++thread_local!(pub(crate) static BORROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
++
++pub(crate) fn crop_png(
+     image: &image::RgbaImage,
+     expected_size: (u32, u32),
+     start: CursorPoint,
+@@ -121,7 +123,13 @@ fn crop_png(
+     );
+     let (x, y, width, height) = capture_bounds(start, end, logical_size, expected_size)
+         .context("Select an area within the screen")?;
+-    let cropped = image::imageops::crop_imm(image, x, y, width, height).to_image();
++    let owned;
++    let cropped = if BORROW.get() && (width, height) == expected_size {
++        image
++    } else {
++        owned = image::imageops::crop_imm(image, x, y, width, height).to_image();
++        &owned
++    };
+     let mut bytes = Vec::new();
+     cropped
+         .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+diff --git a/src/history.rs b/src/history.rs
+index 064a6a9..d36c79c 100644
+--- a/src/history.rs
++++ b/src/history.rs
+@@ -38,7 +38,16 @@ pub fn save_screenshot(png_bytes: &[u8], response: &str) -> Result<ScreenshotDat
+     save_screenshot_at(&history_root()?, png_bytes, response)
+ }
+
+-fn save_screenshot_at(root: &Path, png_bytes: &[u8], response: &str) -> Result<ScreenshotData> {
++thread_local! {
++    pub(crate) static PNG_SYNC: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++    pub(crate) static JSON_SYNC: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++pub(crate) fn save_screenshot_at(
++    root: &Path,
++    png_bytes: &[u8],
++    response: &str,
++) -> Result<ScreenshotData> {
+     let (_lock, mut history) = locked_history(root)?;
+     let screenshot_path = root
+         .join("screenshots")
+@@ -57,7 +66,9 @@ fn save_screenshot_at(root: &Path, png_bytes: &[u8], response: &str) -> Result<S
+     let mut image = create_private_file(&screenshot_path)?;
+     let result = (|| {
+         image.write_all(png_bytes)?;
++        let start = std::time::Instant::now();
+         image.sync_all()?;
++        PNG_SYNC.set(start.elapsed().as_nanos() as u64);
+         drop(image);
+         write_json(&root.join("history.json"), &history)?;
+         Ok(entry)
+@@ -72,7 +83,11 @@ pub fn update_response(path: &str, response: &str) -> Result<Vec<ScreenshotData>
+     update_response_at(&history_root()?, path, response)
+ }
+
+-fn update_response_at(root: &Path, path: &str, response: &str) -> Result<Vec<ScreenshotData>> {
++pub(crate) fn update_response_at(
++    root: &Path,
++    path: &str,
++    response: &str,
++) -> Result<Vec<ScreenshotData>> {
+     let (_lock, mut history) = locked_history(root)?;
+     let entry = history
+         .iter_mut()
+@@ -117,7 +132,7 @@ pub fn read_source(path: &str) -> Result<Vec<u8>> {
+     read_source_at(&history_root()?, path)
+ }
+
+-fn read_source_at(root: &Path, path: &str) -> Result<Vec<u8>> {
++pub(crate) fn read_source_at(root: &Path, path: &str) -> Result<Vec<u8>> {
+     let bytes = with_owned_source(root, path, |file, expected| {
+         let mut source = File::open(file)?;
+         let actual = source.metadata()?;
+@@ -203,7 +218,9 @@ pub(crate) fn write_json(path: &Path, value: &(impl Serialize + ?Sized)) -> Resu
+     let result = (|| {
+         serde_json::to_writer_pretty(&mut file, value)?;
+         file.flush()?;
++        let start = std::time::Instant::now();
+         file.get_ref().sync_all()?;
++        JSON_SYNC.set(start.elapsed().as_nanos() as u64);
+         drop(file);
+         fs::rename(&temporary, path).with_context(|| {
+             format!(
+@@ -223,7 +240,7 @@ pub fn get_history() -> Result<Vec<ScreenshotData>> {
+     get_history_at(&history_root()?)
+ }
+
+-fn get_history_at(root: &Path) -> Result<Vec<ScreenshotData>> {
++pub(crate) fn get_history_at(root: &Path) -> Result<Vec<ScreenshotData>> {
+     let data = match fs::read_to_string(root.join("history.json")) {
+         Ok(data) => data,
+         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+diff --git a/src/ocr.rs b/src/ocr.rs
+index 71e0675..98fdd61 100644
+--- a/src/ocr.rs
++++ b/src/ocr.rs
+@@ -71,6 +71,8 @@ fn refused(raw: &serde_json::Value) -> bool {
+             .is_some_and(|parts| parts.iter().any(|part| part["type"] == "refusal"))
+ }
+
++thread_local!(pub(crate) static PREP: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
++
+ pub async fn perform_ocr(
+     url: &str,
+     model: &str,
+@@ -78,13 +80,23 @@ pub async fn perform_ocr(
+     timeout: Duration,
+     preset: Preset,
+ ) -> Result<String> {
+-    let png_bytes = png_bytes.to_vec();
++    prepared(url, model, png_bytes.to_vec(), timeout, preset).await
++}
++
++pub(crate) async fn prepared(
++    url: &str,
++    model: &str,
++    png_bytes: impl AsRef<[u8]> + Send + 'static,
++    timeout: Duration,
++    preset: Preset,
++) -> Result<String> {
+     let base64_str = tokio::task::spawn_blocking(move || {
+         base64::engine::general_purpose::STANDARD.encode(png_bytes)
+     })
+     .await
+     .context("Could not prepare the image for OCR")?;
+
++    PREP.set(Some(std::time::Instant::now()));
+     let client = openai::OpenAIConfig::new("").with_base_url(url).client();
+
+     let image = Image {
+diff --git a/src/ui/workspace/profile.rs b/src/ui/workspace/profile.rs
+new file mode 100644
+index 0000000..7a9bcdb
+--- /dev/null
++++ b/src/ui/workspace/profile.rs
+@@ -0,0 +1,415 @@
++use super::*;
++use crate::{history::ScreenshotData, ocr};
++use std::{
++    alloc::{GlobalAlloc, Layout, System},
++    cell::Cell,
++    fs,
++    io::{Read, Write},
++    net::TcpListener,
++    path::Path,
++    sync::atomic::{AtomicU64, Ordering::Relaxed},
++    thread,
++};
++
++const COUNT: bool = option_env!("COUNT_ALLOC").is_some();
++const WARM: usize = 3;
++const RUNS: usize = if COUNT { 5 } else { 30 };
++static CALLS: AtomicU64 = AtomicU64::new(0);
++static BYTES: AtomicU64 = AtomicU64::new(0);
++struct Counter;
++#[global_allocator]
++static ALLOC: Counter = Counter;
++fn count(size: usize) {
++    if COUNT {
++        CALLS.fetch_add(1, Relaxed);
++        BYTES.fetch_add(size as u64, Relaxed);
++    }
++}
++unsafe impl GlobalAlloc for Counter {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        count(layout.size());
++        unsafe { System.alloc(layout) }
++    }
++    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++        count(layout.size());
++        unsafe { System.alloc_zeroed(layout) }
++    }
++    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
++        count(size);
++        unsafe { System.realloc(ptr, layout, size) }
++    }
++    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++        unsafe { System.dealloc(ptr, layout) }
++    }
++}
++
++#[derive(Copy, Clone, Default)]
++pub(crate) struct Sample(u64, u64, u64);
++impl std::ops::Add for Sample {
++    type Output = Self;
++    fn add(self, b: Self) -> Self {
++        Self(self.0 + b.0, self.1 + b.1, self.2 + b.2)
++    }
++}
++thread_local! {
++    pub(crate) static SCAN: Cell<Sample> = Cell::default();
++    pub(crate) static CACHE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
++    pub(crate) static CHECK: Cell<bool> = const { Cell::new(false) };
++}
++fn pairs() -> impl Iterator<Item = (usize, bool)> {
++    (0..WARM + RUNS).flat_map(|i| [(i, i % 2 == 0), (i, i % 2 != 0)])
++}
++pub(crate) fn time<T>(f: impl FnOnce() -> T) -> (T, Sample) {
++    let (calls, bytes) = (CALLS.load(Relaxed), BYTES.load(Relaxed));
++    let start = Instant::now();
++    let output = f();
++    (
++        output,
++        Sample(
++            start.elapsed().as_nanos() as u64,
++            CALLS.load(Relaxed) - calls,
++            BYTES.load(Relaxed) - bytes,
++        ),
++    )
++}
++fn log(name: &str, size: usize, i: usize, sample: Sample) {
++    if i >= WARM {
++        println!(
++            "S,{name},{size},{},{},{},{}",
++            i - WARM,
++            sample.0,
++            sample.1,
++            sample.2
++        );
++    }
++}
++fn corpus(n: usize, multilingual: bool) -> Vec<ScreenshotData> {
++    (0..n)
++        .map(|i| {
++            let mut response = format!("Record {i:05}\n");
++            let lines = [1, 2, 3, 5, 6, 8, 12, 16, 22, 40][i % 10];
++            for j in 0..lines {
++                response.push_str(&format!(
++                    "{j:02}: Review release notes for build {i:05} and update the schedule.\n"
++                ));
++            }
++            if multilingual && (i * 31 % 101) < 20 {
++                response.push_str("Réunion · Straße · 東京\n");
++            }
++            if i % 40 == 0 {
++                response.push_str("INVOICE #4317\n");
++            }
++            ScreenshotData {
++                screenshot_path: format!(
++                    "/fixture/.openocr/screenshots/00000000-0000-4000-8000-{i:012}.png"
++                ),
++                created_at: 1_800_000_000 - i as u64,
++                response,
++            }
++        })
++        .collect()
++}
++
++fn workspace_run(rows: Vec<ScreenshotData>, kind: &str) {
++    let n = rows.len();
++    let visible = kind.starts_with("visible");
++    let broad = kind == "visible_all";
++    let query = if broad { "release" } else { "invoice" };
++    let mut session = ScreenshotSession::new(visible, Ok(rows));
++    session.show_latest();
++    let (mut runner, state) = launch(session, 1180., 780.);
++    if visible {
++        runner.poll_n(Duration::from_millis(30), 10);
++        assert!(images(&runner).len() >= 2);
++    }
++    for (i, cached) in pairs() {
++        CACHE.set(cached.then(Vec::new));
++        CHECK.set(i == 0);
++        let tag = if cached { "cache" } else { "base" };
++        let point = paragraph_starting_with(&runner, "Search")
++            .layout()
++            .area
++            .center();
++        runner.click_cursor((point.x as f64, point.y as f64));
++        let mut total = Sample::default();
++        for (k, c) in query.chars().enumerate() {
++            SCAN.set(Sample::default());
++            let (_, key) = time(|| {
++                runner.write_text(c);
++                runner.sync_and_update();
++            });
++            total = total + key;
++            let scan = SCAN.get();
++            assert!(scan.0 > 0);
++            log(&format!("{kind}_key{k}_{tag}"), n, i, key);
++            log(&format!("{kind}_scan{k}_{tag}"), n, i, scan);
++        }
++        log(&format!("{kind}_typing_{tag}"), n, i, total);
++        if cached && i == 0 {
++            CACHE.with_borrow(|cache| {
++                let folded = cache.as_ref().unwrap();
++                let bytes = folded.capacity() * size_of::<String>()
++                    + folded.iter().map(String::capacity).sum::<usize>();
++                println!("F,retained,{n},{kind},{bytes}");
++            });
++        }
++        if broad {
++            find_label(&runner, &n.to_string());
++            find_label(&runner, "Record 00001");
++        } else {
++            find_label(&runner, &format!("{} of {n}", n.div_ceil(40)));
++            find_label(&runner, "Record 00040");
++        }
++        assert_eq!(state.peek().text, state.peek().history[0].response);
++        runner.press_key(Key::Named(NamedKey::Escape));
++        runner.sync_and_update();
++        find_label(&runner, &n.to_string());
++        if cached && i == 0 && kind == "mixed" {
++            search(&mut runner, " STRASSE ");
++            runner.sync_and_update();
++            let count = state
++                .peek()
++                .history
++                .iter()
++                .filter(|e| e.response.contains("Straße"))
++                .count();
++            find_label(&runner, &format!("{count} of {n}"));
++            runner.press_key(Key::Named(NamedKey::Escape));
++            runner.sync_and_update();
++        }
++        CACHE.set(None);
++    }
++}
++
++fn index(root: &Path, rows: &[ScreenshotData], png: &[u8]) {
++    let n = rows.len();
++    let file = root.join("history.json");
++    history::write_json(&file, rows).unwrap();
++    let seed = fs::read(&file).unwrap();
++    println!(
++        "F,rows,{n},json,{},text,{},unicode,{}",
++        seed.len(),
++        rows.iter().map(|e| e.response.len()).sum::<usize>(),
++        rows.iter().filter(|e| !e.response.is_ascii()).count()
++    );
++    for i in 0..WARM + RUNS {
++        let (data, t) = time(|| history::get_history_at(root).unwrap());
++        log("load", n, i, t);
++        assert_eq!(data.len(), n);
++        let (entry, t) =
++            time(|| history::save_screenshot_at(root, png, &rows[1].response).unwrap());
++        log("save", n, i, t);
++        log("png_sync", n, i, Sample(history::PNG_SYNC.get(), 0, 0));
++        log("json_sync", n, i, Sample(history::JSON_SYNC.get(), 0, 0));
++        assert_eq!(history::get_history_at(root).unwrap().len(), n + 1);
++        if n == 1000 {
++            let (source, t) =
++                time(|| history::read_source_at(root, &entry.screenshot_path).unwrap());
++            log("retry_decode", n, i, t);
++            assert_eq!(source, png);
++        }
++        fs::remove_file(entry.screenshot_path).unwrap();
++        fs::write(&file, &seed).unwrap();
++        let path = &rows[n - 1].screenshot_path;
++        let (updated, t) = time(|| history::update_response_at(root, path, "retry").unwrap());
++        log("replace_last", n, i, t);
++        assert_eq!(updated[n - 1].response, "retry");
++        fs::write(&file, &seed).unwrap();
++    }
++}
++
++fn crop(img: &image::RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
++    let mut png = vec![];
++    for (i, borrow) in pairs() {
++        capture::BORROW.set(borrow);
++        let (data, t) = time(|| {
++            capture::crop_png(
++                img,
++                img.dimensions(),
++                (x as f64, y as f64).into(),
++                ((x + w) as f64, (y + h) as f64).into(),
++                Size2D::new(img.width() as f32, img.height() as f32),
++            )
++            .unwrap()
++        });
++        log(
++            if borrow { "crop_borrow" } else { "crop_base" },
++            w as usize,
++            i,
++            t,
++        );
++        if png.is_empty() {
++            png = data
++        } else {
++            assert_eq!(png, data)
++        }
++    }
++    capture::BORROW.set(false);
++    assert_eq!(
++        image::load_from_memory(&png).unwrap().into_rgba8(),
++        image::imageops::crop_imm(img, x, y, w, h).to_image()
++    );
++    println!("F,png,{w},{h},bytes,{}", png.len());
++    png
++}
++
++fn network(png: &[u8], width: usize, wait_ms: u64) {
++    let rt = tokio::runtime::Runtime::new().unwrap();
++    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++    let url = format!("http://{}/v1", listener.local_addr().unwrap());
++    let settings = Settings::default();
++    let text = corpus(10, true).pop().unwrap().response;
++    let body = serde_json::json!({"id":"bench","object":"chat.completion","created":0,"model":settings.model,
++        "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
++        "usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}).to_string();
++    let reply = format!(
++        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
++        body.len()
++    );
++    let shared = Bytes::copy_from_slice(png);
++    for (i, share) in pairs() {
++        let tag = if share { "share" } else { "base" };
++        let mut buf = vec![0u8; 2 * png.len() + 8192];
++        let (ready, go) = std::sync::mpsc::sync_channel(0);
++        let (header, len) = thread::scope(|scope| {
++            let server = scope.spawn(|| {
++                ready.send(()).unwrap();
++                let (mut stream, _) = listener.accept().unwrap();
++                let accept = Instant::now();
++                let mut end = 0;
++                let header = loop {
++                    let n = stream.read(&mut buf[end..]).unwrap();
++                    assert!(n > 0);
++                    end += n;
++                    if let Some(p) = buf[..end].windows(4).position(|x| x == b"\r\n\r\n") {
++                        break p + 4;
++                    }
++                };
++                let head = std::str::from_utf8(&buf[..header]).unwrap();
++                assert!(head.starts_with("POST /v1/chat/completions HTTP/1.1"));
++                let len = head
++                    .lines()
++                    .filter_map(|l| l.split_once(':'))
++                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
++                    .unwrap()
++                    .1
++                    .trim()
++                    .parse::<usize>()
++                    .unwrap();
++                stream.read_exact(&mut buf[end..header + len]).unwrap();
++                let received = Instant::now();
++                if wait_ms > 0 {
++                    thread::sleep(Duration::from_millis(wait_ms));
++                }
++                let send = Instant::now();
++                stream.write_all(reply.as_bytes()).unwrap();
++                (accept, received, send, header, len)
++            });
++            go.recv().unwrap();
++            let start = Instant::now();
++            let (result, t) = time(|| {
++                let deadline = Duration::from_secs(120);
++                if share {
++                    rt.block_on(ocr::prepared(
++                        &url,
++                        &settings.model,
++                        shared.clone(),
++                        deadline,
++                        settings.preset,
++                    ))
++                } else {
++                    rt.block_on(ocr::perform_ocr(
++                        &url,
++                        &settings.model,
++                        &shared,
++                        deadline,
++                        settings.preset,
++                    ))
++                }
++                .unwrap()
++            });
++            let done = Instant::now();
++            let prep = ocr::PREP.get().unwrap();
++            let (accept, received, send, header, len) = server.join().unwrap();
++            assert_eq!(result, text);
++            log(&format!("ocr_{wait_ms}_{tag}"), width, i, t);
++            for (step, a, b) in [
++                ("prep", start, prep),
++                ("to_accept", prep, accept),
++                ("upload", accept, received),
++                ("server", received, send),
++                ("return", send, done),
++            ] {
++                log(
++                    &format!("{step}_{wait_ms}_{tag}"),
++                    width,
++                    i,
++                    Sample((b - a).as_nanos() as u64, 0, 0),
++                );
++            }
++            (header, len)
++        });
++        {
++            use base64::Engine;
++            let json: serde_json::Value =
++                serde_json::from_slice(&buf[header..header + len]).unwrap();
++            assert_eq!(json["model"], settings.model);
++            let image = json["messages"][1]["content"][0]["image_url"]["url"]
++                .as_str()
++                .unwrap();
++            assert_eq!(
++                base64::engine::general_purpose::STANDARD
++                    .decode(image.strip_prefix("data:image/png;base64,").unwrap())
++                    .unwrap(),
++                png
++            );
++            if i == 0 && !share {
++                println!(
++                    "F,network,{width},wait,{wait_ms},body,{len},reply,{}",
++                    body.len()
++                );
++            }
++        }
++    }
++}
++
++#[test]
++#[ignore]
++fn measure() {
++    println!("F,alloc,{COUNT},runs,{RUNS}");
++    let root = std::env::current_dir()
++        .unwrap()
++        .join(format!("fixture-{}", uuid::Uuid::new_v4()));
++    fs::create_dir(&root).unwrap();
++    let demo = image::open("demo.png").unwrap().into_rgba8();
++    let big = image::RgbaImage::from_fn(1920, 1080, |x, y| *demo.get_pixel(x % 1180, y % 780));
++    let small_png = crop(&big, 320, 365, 535, 32);
++    let png = crop(&demo, 0, 0, 1180, 780);
++    let big_png = crop(&big, 0, 0, 1920, 1080);
++    let partial = crop(&big, 370, 240, 640, 360);
++    for n in [100, 1000, 10000] {
++        let rows = corpus(n, true);
++        index(&root, &rows, &png);
++        workspace_run(history::get_history_at(&root).unwrap(), "mixed");
++    }
++    history::write_json(&root.join("history.json"), &corpus(10000, false)).unwrap();
++    workspace_run(history::get_history_at(&root).unwrap(), "ascii");
++    for n in [1000, 10000] {
++        let mut rows = corpus(n, true);
++        for (i, row) in rows.iter_mut().enumerate() {
++            let path = root.join(format!("{i:05}.png"));
++            fs::write(&path, if i % 8 == 0 { &png } else { &small_png }).unwrap();
++            row.screenshot_path = path.to_string_lossy().into_owned();
++        }
++        history::write_json(&root.join("history.json"), &rows).unwrap();
++        for kind in ["visible", "visible_all"] {
++            workspace_run(history::get_history_at(&root).unwrap(), kind);
++        }
++    }
++    fs::remove_dir_all(root).unwrap();
++    network(&small_png, 535, 0);
++    network(&partial, 640, 0);
++    network(&png, 1180, 0);
++    network(&big_png, 1920, 0);
++    network(&png, 1180, 120);
++}
+diff --git a/src/ui/workspace/tests.rs b/src/ui/workspace/tests.rs
+index 473f1ad..b57dc3b 100644
+--- a/src/ui/workspace/tests.rs
++++ b/src/ui/workspace/tests.rs
+@@ -1,5 +1,8 @@
+ use std::time::Duration;
+
++#[path = "profile.rs"]
++pub(crate) mod profile;
++
+ use freya::elements::{image::ImageElement, label::LabelElement, paragraph::ParagraphElement};
+ use freya_testing::{TestingNode, TestingRunner};
+
+diff --git a/src/ui/workspace.rs b/src/ui/workspace.rs
+index f9981d0..1634bb5 100644
+--- a/src/ui/workspace.rs
++++ b/src/ui/workspace.rs
+@@ -299,19 +299,46 @@ fn library(
+     let state = session.read();
+     let total = state.history.len();
+     let filter = UniCase::new(query.read().trim()).to_folded_case();
+-    let matches = (!filter.is_empty()).then(|| {
+-        state
+-            .history
+-            .iter()
+-            .enumerate()
+-            .filter(|(_, entry)| {
+-                UniCase::new(&entry.response)
+-                    .to_folded_case()
+-                    .contains(&filter)
++    let (matches, scan) = tests::profile::time(|| {
++        (!filter.is_empty()).then(|| {
++            let baseline = || {
++                state
++                    .history
++                    .iter()
++                    .enumerate()
++                    .filter(|(_, entry)| {
++                        UniCase::new(&entry.response)
++                            .to_folded_case()
++                            .contains(&filter)
++                    })
++                    .map(|(index, _)| index)
++                    .collect::<Vec<_>>()
++            };
++            tests::profile::CACHE.with_borrow_mut(|cache| {
++                let Some(folded) = cache else {
++                    return baseline();
++                };
++                if folded.is_empty() {
++                    *folded = state
++                        .history
++                        .iter()
++                        .map(|e| UniCase::new(&e.response).to_folded_case())
++                        .collect();
++                }
++                let hits = folded
++                    .iter()
++                    .enumerate()
++                    .filter(|(_, text)| text.contains(&filter))
++                    .map(|(i, _)| i)
++                    .collect::<Vec<_>>();
++                if tests::profile::CHECK.get() {
++                    assert_eq!(hits, baseline());
++                }
++                hits
+             })
+-            .map(|(index, _)| index)
+-            .collect::<Vec<_>>()
++        })
+     });
++    tests::profile::SCAN.with(|s| s.set(s.get() + scan));
+     let len = matches.as_ref().map_or(total, Vec::len);
+     let now = SystemTime::now()
+         .duration_since(UNIX_EPOCH)

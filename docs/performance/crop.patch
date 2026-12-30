@@ -1,0 +1,103 @@
+diff --git a/src/capture.rs b/src/capture.rs
+index ece1ed8..9ce4260 100644
+--- a/src/capture.rs
++++ b/src/capture.rs
+@@ -108,8 +108,6 @@ pub async fn region(
+     .context("Screen capture task failed")?
+ }
+
+-thread_local!(pub(crate) static BORROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+-
+ pub(crate) fn crop_png(
+     image: &image::RgbaImage,
+     expected_size: (u32, u32),
+@@ -123,13 +121,7 @@ pub(crate) fn crop_png(
+     );
+     let (x, y, width, height) = capture_bounds(start, end, logical_size, expected_size)
+         .context("Select an area within the screen")?;
+-    let owned;
+-    let cropped = if BORROW.get() && (width, height) == expected_size {
+-        image
+-    } else {
+-        owned = image::imageops::crop_imm(image, x, y, width, height).to_image();
+-        &owned
+-    };
++    let cropped = image::imageops::crop_imm(image, x, y, width, height).to_image();
+     let mut bytes = Vec::new();
+     cropped
+         .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+diff --git a/src/current.rs b/src/current.rs
+index 3e7f053..bbbe7e2 100644
+--- a/src/current.rs
++++ b/src/current.rs
+@@ -108,7 +108,7 @@ pub async fn region(
+     .context("Screen capture task failed")?
+ }
+
+-fn crop_png(
++pub(crate) fn crop_png(
+     image: &image::RgbaImage,
+     expected_size: (u32, u32),
+     start: CursorPoint,
+diff --git a/src/ui/workspace/profile.rs b/src/ui/workspace/profile.rs
+index 7a9bcdb..09290b2 100644
+--- a/src/ui/workspace/profile.rs
++++ b/src/ui/workspace/profile.rs
+@@ -218,12 +218,17 @@ fn index(root: &Path, rows: &[ScreenshotData], png: &[u8]) {
+     }
+ }
+
++#[allow(dead_code)]
++#[path = "../../current.rs"]
++mod current;
++
+ fn crop(img: &image::RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+     let mut png = vec![];
++    let mut requested = [0; 2];
+     for (i, borrow) in pairs() {
+-        capture::BORROW.set(borrow);
++        let encode = if borrow { current::crop_png } else { capture::crop_png };
+         let (data, t) = time(|| {
+-            capture::crop_png(
++            encode(
+                 img,
+                 img.dimensions(),
+                 (x as f64, y as f64).into(),
+@@ -238,13 +243,17 @@ fn crop(img: &image::RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+             i,
+             t,
+         );
++        requested[borrow as usize] = t.2;
+         if png.is_empty() {
+             png = data
+         } else {
+             assert_eq!(png, data)
+         }
+     }
+-    capture::BORROW.set(false);
++    if COUNT {
++        let pixels = if (w, h) == img.dimensions() { img.len() } else { 0 };
++        assert_eq!(requested[0] - requested[1], pixels as u64, "{w}x{h} copy savings");
++    }
+     assert_eq!(
+         image::load_from_memory(&png).unwrap().into_rgba8(),
+         image::imageops::crop_imm(img, x, y, w, h).to_image()
+@@ -373,6 +382,18 @@ fn network(png: &[u8], width: usize, wait_ms: u64) {
+     }
+ }
+
++#[test]
++#[ignore]
++fn measure_crops() {
++    println!("F,alloc,{COUNT},runs,{RUNS}");
++    let demo = image::open("demo.png").unwrap().into_rgba8();
++    let big = image::RgbaImage::from_fn(1920, 1080, |x, y| *demo.get_pixel(x % 1180, y % 780));
++    crop(&big, 320, 365, 535, 32);
++    crop(&demo, 0, 0, 1180, 780);
++    crop(&big, 0, 0, 1920, 1080);
++    crop(&big, 370, 240, 640, 360);
++}
++
+ #[test]
+ #[ignore]
+ fn measure() {
