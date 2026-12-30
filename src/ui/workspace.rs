@@ -1,7 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use freya::icons::lucide;
-use unicase::UniCase;
 
 use super::*;
 
@@ -298,20 +297,7 @@ fn library(
     let c = &theme.read().colors;
     let state = session.read();
     let total = state.history.len();
-    let filter = UniCase::new(query.read().trim()).to_folded_case();
-    let matches = (!filter.is_empty()).then(|| {
-        state
-            .history
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                UniCase::new(&entry.response)
-                    .to_folded_case()
-                    .contains(&filter)
-            })
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>()
-    });
+    let (filter, matches) = state.search_history(&query.read());
     let len = matches.as_ref().map_or(total, Vec::len);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

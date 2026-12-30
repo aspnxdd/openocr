@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    cell::OnceCell,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use freya::{
@@ -8,6 +11,7 @@ use freya::{
         window::{Fullscreen, WindowId},
     },
 };
+use unicase::UniCase;
 
 use crate::{capture, desktop::Action, history, settings::Settings};
 
@@ -45,6 +49,7 @@ pub struct ScreenshotSession {
     settings: Settings,
     system_theme: mundy::ColorScheme,
     history: Vec<history::ScreenshotData>,
+    folded_history: OnceCell<Vec<String>>,
     history_error: Option<String>,
     selected_path: Option<String>,
     display_screenshot: bool,
@@ -67,6 +72,7 @@ impl ScreenshotSession {
             settings,
             system_theme: mundy::ColorScheme::NoPreference,
             history: Vec::new(),
+            folded_history: OnceCell::new(),
             history_error: None,
             error: None,
             img_bytes: (Instant::now(), Bytes::new()),
@@ -92,16 +98,41 @@ impl ScreenshotSession {
         session
     }
 
+    fn history_mut(&mut self) -> &mut Vec<history::ScreenshotData> {
+        self.folded_history.take();
+        &mut self.history
+    }
+
     fn reload_history(&mut self, history: Result<Vec<history::ScreenshotData>>) {
         self.clear_result();
         self.error = None;
-        (self.history, self.history_error) = match history {
+        (*self.history_mut(), self.history_error) = match history {
             Ok(entries) => (entries, None),
             Err(e) => (
                 Vec::new(),
                 Some(format!("Could not load capture history: {e:#}")),
             ),
         };
+    }
+
+    fn search_history(&self, query: &str) -> (String, Option<Vec<usize>>) {
+        let filter = UniCase::new(query.trim()).to_folded_case();
+        if filter.is_empty() {
+            return (filter, None);
+        }
+        let folded = self.folded_history.get_or_init(|| {
+            self.history
+                .iter()
+                .map(|entry| UniCase::new(&entry.response).to_folded_case())
+                .collect()
+        });
+        let matches = folded
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| text.contains(&filter))
+            .map(|(index, _)| index)
+            .collect();
+        (filter, Some(matches))
     }
 
     fn show_latest(&mut self) {
@@ -182,11 +213,11 @@ impl ScreenshotSession {
             }
             Ok(Saved::New(entry)) => {
                 self.selected_path = Some(entry.screenshot_path.clone());
-                self.history.insert(0, entry);
+                self.history_mut().insert(0, entry);
                 TextState::Saved
             }
             Ok(Saved::Replaced(history)) => {
-                self.history = history;
+                *self.history_mut() = history;
                 self.history_error = None;
                 TextState::Saved
             }
@@ -301,7 +332,7 @@ fn delete_entries(mut session: State<ScreenshotSession>, paths: Vec<String>) {
         state.status = CaptureStatus::Idle;
         match result {
             Ok((history, warning)) => {
-                state.history = history;
+                *state.history_mut() = history;
                 state.history_error = None;
                 state.error = None;
                 if state.selected_path.as_ref().is_some_and(|path| {
@@ -448,6 +479,7 @@ fn dismiss_workspace(mut session: State<ScreenshotSession>) -> bool {
     }
     state.cancel();
     state.window_id = None;
+    state.folded_history.take();
     state.clear_result();
     state.error = None;
     true

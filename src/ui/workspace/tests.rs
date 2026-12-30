@@ -141,7 +141,7 @@ fn workspace_layout_and_history_work_at_both_sizes() {
         assert_eq!(session.peek().text, SECOND);
         assert_eq!(session.peek().img_bytes.1.is_empty(), !display_screenshot);
 
-        session.write().history[0].screenshot_path = "/missing/openocr-test.png".to_string();
+        session.write().history_mut()[0].screenshot_path = "/missing/openocr-test.png".to_string();
         runner.sync_and_update();
         click(&mut runner, FIRST);
         assert_eq!(session.peek().text, FIRST);
@@ -187,13 +187,87 @@ fn hidden_source_never_renders_cached_bytes_or_history_thumbnails() {
 }
 
 #[test]
+fn search_cache_tracks_saved_rows() {
+    let mut session = fixture_session(false);
+    assert_eq!(session.search_history("  "), (String::new(), None));
+    assert!(session.folded_history.get().is_none());
+    assert_eq!(
+        session.search_history(" SECOND "),
+        ("second".into(), Some(vec![1]))
+    );
+    assert!(session.folded_history.get().is_some());
+
+    let new = history::ScreenshotData {
+        screenshot_path: "new.png".into(),
+        created_at: 1_800_000_001,
+        response: "new".into(),
+    };
+    session.apply_result(Bytes::new(), "new".into(), Ok(Saved::New(new)));
+    assert_eq!(session.search_history("second").1, Some(vec![2]));
+
+    let original = session.history.clone();
+    session.show_history(&original[2]);
+    let mut updated = original.clone();
+    updated[2].response = "revised".into();
+    session.apply_result(Bytes::new(), "revised".into(), Ok(Saved::Replaced(updated)));
+    assert_eq!(session.search_history("second").1, Some(vec![]));
+    assert_eq!(session.search_history("revised").1, Some(vec![2]));
+    session.reload_history(Ok(original));
+    assert_eq!(session.search_history("second").1, Some(vec![2]));
+}
+
+#[test]
+fn search_cache_after_removal() {
+    let mut session = fixture_session(false);
+    assert_eq!(session.search_history("second").1, Some(vec![1]));
+    let survivor = session.history[1].clone();
+    *session.history_mut() = vec![survivor.clone()];
+    assert_eq!(session.search_history("second").1, Some(vec![0]));
+    *session.history_mut() = vec![];
+    assert_eq!(session.search_history("second").1, Some(vec![]));
+
+    session.reload_history(Ok(vec![survivor]));
+    assert_eq!(session.search_history("second").1, Some(vec![0]));
+    session.reload_history(Err(anyhow::anyhow!("bad index")));
+    assert_eq!(session.search_history("second").1, Some(vec![]));
+    assert!(session.history_error.unwrap().contains("bad index"));
+}
+
+#[test]
+fn search_cache_excludes_unsaved_text() {
+    let mut session = fixture_session(false);
+    assert_eq!(session.search_history("second").1, Some(vec![1]));
+    for saved in [Ok(Saved::Private), Err(anyhow::anyhow!("disk full"))] {
+        session.apply_result(Bytes::new(), "private".into(), saved);
+        assert!(session.folded_history.get().is_some());
+        assert_eq!(session.search_history("second").1, Some(vec![1]));
+        assert_eq!(session.search_history("private").1, Some(vec![]));
+    }
+
+    let (_runner, mut session) = launch(session, 760.0, 600.0);
+    session.write().status = CaptureStatus::Saving;
+    assert!(!dismiss_workspace(session));
+    assert!(session.peek().folded_history.get().is_some());
+    session.write().status = CaptureStatus::Idle;
+    assert!(dismiss_workspace(session));
+    assert!(session.peek().folded_history.get().is_none());
+}
+
+#[test]
 fn search_matches_full_unicode_text_and_selects_the_filtered_row() {
     let mut session = fixture_session(false);
-    session.history[0].response = format!("{FIRST}\nSTRAẞE");
-    session.history[1].response = format!("{SECOND}\nCAFÉ résumé · Straße");
+    session.history_mut()[0].response = format!("{FIRST}\nSTRAẞE");
+    session.history_mut()[1].response = format!("{SECOND}\nCAFÉ résumé · Straße");
     session.show_latest();
     let (mut runner, session) = launch(session, 760.0, 600.0);
-    search(&mut runner, "café RÉSUMÉ · STRASSE");
+    search(&mut runner, " café RÉSUMÉ · STRASS");
+    let folded = session.peek().folded_history.get().unwrap().as_ptr();
+    runner.write_text("E ");
+    runner.sync_and_update();
+    assert_eq!(
+        session.peek().folded_history.get().unwrap().as_ptr(),
+        folded
+    );
     assert!(label_node(&runner, FIRST).is_none());
     assert_eq!(
         session.peek().text,
@@ -498,7 +572,7 @@ fn compact_dark_mode_shows_feedback_and_blocks_actions_when_busy() {
 #[test]
 fn long_history_keeps_rows_aligned_while_scrolling() {
     let mut session = fixture_session(false);
-    session.history = (0..30)
+    *session.history_mut() = (0..30)
         .map(|index| history::ScreenshotData {
             screenshot_path: format!(
                 "{}/{}demo.png",
