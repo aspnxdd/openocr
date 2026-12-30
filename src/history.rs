@@ -199,7 +199,7 @@ fn create_private_file(path: &Path) -> io::Result<File> {
 
 pub(crate) fn write_json(path: &Path, value: &(impl Serialize + ?Sized)) -> Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = BufWriter::new(create_private_file(&temporary)?);
+    let mut file = BufWriter::with_capacity(64 * 1024, create_private_file(&temporary)?);
     let result = (|| {
         serde_json::to_writer_pretty(&mut file, value)?;
         file.flush()?;
