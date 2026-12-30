@@ -121,7 +121,13 @@ fn crop_png(
     );
     let (x, y, width, height) = capture_bounds(start, end, logical_size, expected_size)
         .context("Select an area within the screen")?;
-    let cropped = image::imageops::crop_imm(image, x, y, width, height).to_image();
+    let owned;
+    let cropped = if (x, y) == (0, 0) && (width, height) == expected_size {
+        image
+    } else {
+        owned = image::imageops::crop_imm(image, x, y, width, height).to_image();
+        &owned
+    };
     let mut bytes = Vec::new();
     cropped
         .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
@@ -259,6 +265,33 @@ mod tests {
         assert_eq!(bounds((110.0, 10.0).into(), (120.0, 20.0).into()), None);
         assert_eq!(bounds((20.0, 20.0).into(), (20.0, 20.0).into()), None);
         assert_eq!(bounds((1.1, 2.8).into(), (1.1, 3.2).into()), None);
+    }
+
+    #[test]
+    fn full_frame_and_one_pixel_insets_preserve_selection_edges() {
+        let image =
+            image::RgbaImage::from_fn(6, 4, |x, y| image::Rgba([x as u8, y as u8, 42, 255]));
+        for (start, end, x, y, w, h) in [
+            ((4., 3.), (-1., -1.), 0, 0, 6, 4),
+            ((3., 2.), (0.5, 0.), 1, 0, 5, 4),
+            ((3., 2.), (0., 0.5), 0, 1, 6, 3),
+            ((0., 0.), (2.5, 2.), 0, 0, 5, 4),
+            ((0., 0.), (3., 1.5), 0, 0, 6, 3),
+        ] {
+            let png = crop_png(
+                &image,
+                (6, 4),
+                start.into(),
+                end.into(),
+                Size2D::new(3., 2.),
+            )
+            .unwrap();
+            let expected = image::RgbaImage::from_fn(w, h, |i, j| *image.get_pixel(x + i, y + j));
+            assert_eq!(
+                image::load_from_memory(&png).unwrap().into_rgba8(),
+                expected
+            );
+        }
     }
 
     #[test]
